@@ -488,6 +488,43 @@ export class HomemadeStack extends cdk.Stack {
       },
     })
 
+    // ────────────────────────────────────────────────────────────────
+    // Cloudflare Tunnel (cost review, 1 Dec 2026).
+    //
+    // CLOUDFLARE_TUNNEL=1 adds a `cloudflared` sidecar that dials OUT to
+    // Cloudflare and hands visitors to the web container on localhost:3000,
+    // so the site no longer needs a load balancer in front of it. The tunnel
+    // token lives in Secrets Manager `homemade/cloudflare-tunnel-token`, and
+    // the tunnel's public hostnames (homemade.education, www) point at
+    // http://localhost:3000. The sidecar only starts once the web container
+    // is healthy, so a rolling deploy never sends visitors to a cold task.
+    //
+    // REMOVE_ALB=1 (only together with CLOUDFLARE_TUNNEL=1, and only after the
+    // DNS records point at the tunnel) then drops the ALB further down.
+    // ────────────────────────────────────────────────────────────────
+    const cloudflareTunnel = process.env.CLOUDFLARE_TUNNEL === '1'
+    const removeAlb = cloudflareTunnel && process.env.REMOVE_ALB === '1'
+    if (cloudflareTunnel) {
+      const tunnelTokenSecret = secretsmanager.Secret.fromSecretNameV2(
+        this,
+        'CloudflareTunnelTokenSecret',
+        'homemade/cloudflare-tunnel-token',
+      )
+      const cloudflared = taskDef.addContainer('cloudflared', {
+        containerName: 'cloudflared',
+        image: ecs.ContainerImage.fromRegistry('cloudflare/cloudflared:2026.11.2'),
+        command: ['tunnel', '--no-autoupdate', '--metrics', '127.0.0.1:20241', 'run'],
+        secrets: { TUNNEL_TOKEN: ecs.Secret.fromSecretsManager(tunnelTokenSecret) },
+        logging: ecs.LogDriver.awsLogs({ streamPrefix: 'cloudflared', logGroup }),
+        memoryReservationMiB: 64,
+        essential: true,
+      })
+      cloudflared.addContainerDependencies({
+        container: webContainer,
+        condition: ecs.ContainerDependencyCondition.HEALTHY,
+      })
+    }
+
     // Desired count is env-controllable so the very first `cdk deploy` can run
     // with 0 tasks (infra-only), then we push an image to ECR and scale up.
     // Steady state runs at 1 (cost review, 1 Dec 2026): the two tasks averaged
@@ -512,132 +549,6 @@ export class HomemadeStack extends cdk.Stack {
     })
 
     // ────────────────────────────────────────────────────────────────
-    // ALB — HTTPS:443 with Cloudflare Origin Cert, HTTP:80 to HTTPS redirect.
-    //
-    // The cert is imported into ACM separately (Cloudflare Origin Certs can't
-    // go through ACM's automatic validation). Pass the imported cert's ARN at
-    // deploy time via `ORIGIN_CERT_ARN`. If unset, the stack falls back to
-    // HTTP-only — useful for re-bootstrapping or rolling back.
-    // ────────────────────────────────────────────────────────────────
-    const alb = new elbv2.ApplicationLoadBalancer(this, 'WebAlb', {
-      loadBalancerName: 'homemade-web',
-      vpc,
-      internetFacing: true,
-    })
-
-    const targetGroup = new elbv2.ApplicationTargetGroup(this, 'WebTargetGroup', {
-      targetGroupName: 'homemade-web',
-      vpc,
-      port: 3000,
-      protocol: elbv2.ApplicationProtocol.HTTP,
-      targetType: elbv2.TargetType.IP,
-      healthCheck: {
-        path: '/healthz',
-        healthyHttpCodes: '200',
-        interval: cdk.Duration.seconds(30),
-        timeout: cdk.Duration.seconds(5),
-        healthyThresholdCount: 2,
-        unhealthyThresholdCount: 3,
-      },
-      deregistrationDelay: cdk.Duration.seconds(15),
-    })
-    // The existing target group in CFN was nested under the old HttpListener
-    // construct path; preserve its logical ID so this refactor doesn't trigger
-    // a replacement (which would fail on name collision since the target
-    // group's name is fixed to "homemade-web").
-    ;(targetGroup.node.defaultChild as cdk.CfnResource).overrideLogicalId(
-      'WebAlbHttpListenerWebTargetsGroupFC6895C7',
-    )
-    targetGroup.addTarget(service)
-
-    const originCertArn = process.env.ORIGIN_CERT_ARN
-    const httpPort80Redirect = process.env.HTTP_PORT_80_REDIRECT === '1'
-
-    if (originCertArn) {
-      const originCert = acm.Certificate.fromCertificateArn(
-        this,
-        'OriginCert',
-        originCertArn,
-      )
-
-      alb.addListener('HttpsListener', {
-        port: 443,
-        protocol: elbv2.ApplicationProtocol.HTTPS,
-        certificates: [originCert],
-        defaultTargetGroups: [targetGroup],
-        // Ingress is locked to Cloudflare IPs below — never `open: true`,
-        // which would re-add a 0.0.0.0/0 rule.
-        open: false,
-      })
-    }
-
-    // HTTP:80 listener — defined under the original `HttpListener` construct
-    // ID so CFN updates the existing port-80 listener in place rather than
-    // destroying + recreating it. Default action depends on stage:
-    //   - Stage 1/2: forward to target group (keep site reachable, especially
-    //     while Cloudflare is still in Flexible mode and is the one hitting
-    //     port 80).
-    //   - Stage 3: redirect to HTTPS:443 (Cloudflare is on Full strict now,
-    //     so it never hits port 80; this catches stray direct-ALB requests).
-    alb.addListener('HttpListener', {
-      port: 80,
-      protocol: elbv2.ApplicationProtocol.HTTP,
-      // Ingress is locked to Cloudflare IPs below — never `open: true`.
-      open: false,
-      ...(originCertArn && httpPort80Redirect
-        ? {
-            defaultAction: elbv2.ListenerAction.redirect({
-              protocol: 'HTTPS',
-              port: '443',
-              permanent: true,
-            }),
-          }
-        : {
-            defaultTargetGroups: [targetGroup],
-          }),
-    })
-
-    // ────────────────────────────────────────────────────────────────
-    // Cloudflare-only ALB ingress.
-    //
-    // The ALB has a public IP and a public DNS name. Without this lockdown,
-    // any internet scanner can probe it directly and bypass every Cloudflare
-    // protection (WAF, bot detection, rate limits). Only Cloudflare's
-    // published origin IP ranges are allowed to reach the listener ports.
-    //
-    // Refresh procedure when Cloudflare updates its ranges:
-    // docs/refresh-cloudflare-ips.md.
-    //
-    // CloudWatch metrics (Alb5xxAlarm, TargetUnhealthyAlarm,
-    // EcsRunningTaskAlarm) pull from AWS-internal metric services, not by
-    // probing the ALB, so they continue working under this lockdown.
-    // ────────────────────────────────────────────────────────────────
-    for (const cidr of CLOUDFLARE_IPV4) {
-      alb.connections.allowFrom(
-        ec2.Peer.ipv4(cidr),
-        ec2.Port.tcp(80),
-        `Cloudflare ${cidr} to ALB:80`,
-      )
-      alb.connections.allowFrom(
-        ec2.Peer.ipv4(cidr),
-        ec2.Port.tcp(443),
-        `Cloudflare ${cidr} to ALB:443`,
-      )
-    }
-    for (const cidr of CLOUDFLARE_IPV6) {
-      alb.connections.allowFrom(
-        ec2.Peer.ipv6(cidr),
-        ec2.Port.tcp(80),
-        `Cloudflare ${cidr} to ALB:80`,
-      )
-      alb.connections.allowFrom(
-        ec2.Peer.ipv6(cidr),
-        ec2.Port.tcp(443),
-        `Cloudflare ${cidr} to ALB:443`,
-      )
-    }
-
-    // ────────────────────────────────────────────────────────────────
     // Alarms — SNS topic with email subscription, three CloudWatch alarms.
     //
     // Goal: SOMETHING wakes someone when the site is down. Thresholds are
@@ -654,53 +565,186 @@ export class HomemadeStack extends cdk.Stack {
 
     const alarmAction = new cloudwatchActions.SnsAction(alarmTopic)
 
-    const elb5xxAlarm = new cloudwatch.Alarm(this, 'Alb5xxAlarm', {
-      alarmName: 'homemade-web-alb-5xx',
-      alarmDescription:
-        'ALB-originated 5xx responses (target-side OR ALB-side) over 5 in any 5-minute window.',
-      metric: new cloudwatch.MathExpression({
-        expression: 'elb5xx + target5xx',
-        usingMetrics: {
-          elb5xx: new cloudwatch.Metric({
-            namespace: 'AWS/ApplicationELB',
-            metricName: 'HTTPCode_ELB_5XX_Count',
-            dimensionsMap: { LoadBalancer: alb.loadBalancerFullName },
-            statistic: 'Sum',
-            period: cdk.Duration.minutes(1),
-          }),
-          target5xx: new cloudwatch.Metric({
-            namespace: 'AWS/ApplicationELB',
-            metricName: 'HTTPCode_Target_5XX_Count',
-            dimensionsMap: { LoadBalancer: alb.loadBalancerFullName },
-            statistic: 'Sum',
-            period: cdk.Duration.minutes(1),
-          }),
-        },
-        period: cdk.Duration.minutes(1),
-      }),
-      threshold: 5,
-      evaluationPeriods: 5,
-      datapointsToAlarm: 3,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-    })
-    elb5xxAlarm.addAlarmAction(alarmAction)
-    cdk.Tags.of(elb5xxAlarm).add('Project', 'Homemade')
+    // With the Cloudflare Tunnel live (REMOVE_ALB=1, see the cloudflared
+    // sidecar above) the load balancer, its listeners, its Cloudflare-only
+    // ingress rules and the two ALB alarms are not created. That saves the
+    // ALB hours plus its two public IPv4 addresses (~$27/month, 1 Dec 2026).
+    let alb: elbv2.ApplicationLoadBalancer | undefined
+    if (!removeAlb) {
+      // ────────────────────────────────────────────────────────────────
+      // ALB — HTTPS:443 with Cloudflare Origin Cert, HTTP:80 to HTTPS redirect.
+      //
+      // The cert is imported into ACM separately (Cloudflare Origin Certs can't
+      // go through ACM's automatic validation). Pass the imported cert's ARN at
+      // deploy time via `ORIGIN_CERT_ARN`. If unset, the stack falls back to
+      // HTTP-only — useful for re-bootstrapping or rolling back.
+      // ────────────────────────────────────────────────────────────────
+      alb = new elbv2.ApplicationLoadBalancer(this, 'WebAlb', {
+        loadBalancerName: 'homemade-web',
+        vpc,
+        internetFacing: true,
+      })
 
-    const unhealthyTargetAlarm = new cloudwatch.Alarm(this, 'TargetUnhealthyAlarm', {
-      alarmName: 'homemade-web-targets-unhealthy',
-      alarmDescription: 'Healthy host count on the target group dropped below 1.',
-      metric: targetGroup.metrics.healthyHostCount({
-        period: cdk.Duration.minutes(1),
-        statistic: 'Minimum',
-      }),
-      threshold: 1,
-      evaluationPeriods: 2,
-      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
-    })
-    unhealthyTargetAlarm.addAlarmAction(alarmAction)
-    cdk.Tags.of(unhealthyTargetAlarm).add('Project', 'Homemade')
+      const targetGroup = new elbv2.ApplicationTargetGroup(this, 'WebTargetGroup', {
+        targetGroupName: 'homemade-web',
+        vpc,
+        port: 3000,
+        protocol: elbv2.ApplicationProtocol.HTTP,
+        targetType: elbv2.TargetType.IP,
+        healthCheck: {
+          path: '/healthz',
+          healthyHttpCodes: '200',
+          interval: cdk.Duration.seconds(30),
+          timeout: cdk.Duration.seconds(5),
+          healthyThresholdCount: 2,
+          unhealthyThresholdCount: 3,
+        },
+        deregistrationDelay: cdk.Duration.seconds(15),
+      })
+      // The existing target group in CFN was nested under the old HttpListener
+      // construct path; preserve its logical ID so this refactor doesn't trigger
+      // a replacement (which would fail on name collision since the target
+      // group's name is fixed to "homemade-web").
+      ;(targetGroup.node.defaultChild as cdk.CfnResource).overrideLogicalId(
+        'WebAlbHttpListenerWebTargetsGroupFC6895C7',
+      )
+      targetGroup.addTarget(service)
+
+      const originCertArn = process.env.ORIGIN_CERT_ARN
+      const httpPort80Redirect = process.env.HTTP_PORT_80_REDIRECT === '1'
+
+      if (originCertArn) {
+        const originCert = acm.Certificate.fromCertificateArn(
+          this,
+          'OriginCert',
+          originCertArn,
+        )
+
+        alb.addListener('HttpsListener', {
+          port: 443,
+          protocol: elbv2.ApplicationProtocol.HTTPS,
+          certificates: [originCert],
+          defaultTargetGroups: [targetGroup],
+          // Ingress is locked to Cloudflare IPs below — never `open: true`,
+          // which would re-add a 0.0.0.0/0 rule.
+          open: false,
+        })
+      }
+
+      // HTTP:80 listener — defined under the original `HttpListener` construct
+      // ID so CFN updates the existing port-80 listener in place rather than
+      // destroying + recreating it. Default action depends on stage:
+      //   - Stage 1/2: forward to target group (keep site reachable, especially
+      //     while Cloudflare is still in Flexible mode and is the one hitting
+      //     port 80).
+      //   - Stage 3: redirect to HTTPS:443 (Cloudflare is on Full strict now,
+      //     so it never hits port 80; this catches stray direct-ALB requests).
+      alb.addListener('HttpListener', {
+        port: 80,
+        protocol: elbv2.ApplicationProtocol.HTTP,
+        // Ingress is locked to Cloudflare IPs below — never `open: true`.
+        open: false,
+        ...(originCertArn && httpPort80Redirect
+          ? {
+              defaultAction: elbv2.ListenerAction.redirect({
+                protocol: 'HTTPS',
+                port: '443',
+                permanent: true,
+              }),
+            }
+          : {
+              defaultTargetGroups: [targetGroup],
+            }),
+      })
+
+      // ────────────────────────────────────────────────────────────────
+      // Cloudflare-only ALB ingress.
+      //
+      // The ALB has a public IP and a public DNS name. Without this lockdown,
+      // any internet scanner can probe it directly and bypass every Cloudflare
+      // protection (WAF, bot detection, rate limits). Only Cloudflare's
+      // published origin IP ranges are allowed to reach the listener ports.
+      //
+      // Refresh procedure when Cloudflare updates its ranges:
+      // docs/refresh-cloudflare-ips.md.
+      //
+      // CloudWatch metrics (Alb5xxAlarm, TargetUnhealthyAlarm,
+      // EcsRunningTaskAlarm) pull from AWS-internal metric services, not by
+      // probing the ALB, so they continue working under this lockdown.
+      // ────────────────────────────────────────────────────────────────
+      for (const cidr of CLOUDFLARE_IPV4) {
+        alb.connections.allowFrom(
+          ec2.Peer.ipv4(cidr),
+          ec2.Port.tcp(80),
+          `Cloudflare ${cidr} to ALB:80`,
+        )
+        alb.connections.allowFrom(
+          ec2.Peer.ipv4(cidr),
+          ec2.Port.tcp(443),
+          `Cloudflare ${cidr} to ALB:443`,
+        )
+      }
+      for (const cidr of CLOUDFLARE_IPV6) {
+        alb.connections.allowFrom(
+          ec2.Peer.ipv6(cidr),
+          ec2.Port.tcp(80),
+          `Cloudflare ${cidr} to ALB:80`,
+        )
+        alb.connections.allowFrom(
+          ec2.Peer.ipv6(cidr),
+          ec2.Port.tcp(443),
+          `Cloudflare ${cidr} to ALB:443`,
+        )
+      }
+
+      const elb5xxAlarm = new cloudwatch.Alarm(this, 'Alb5xxAlarm', {
+        alarmName: 'homemade-web-alb-5xx',
+        alarmDescription:
+          'ALB-originated 5xx responses (target-side OR ALB-side) over 5 in any 5-minute window.',
+        metric: new cloudwatch.MathExpression({
+          expression: 'elb5xx + target5xx',
+          usingMetrics: {
+            elb5xx: new cloudwatch.Metric({
+              namespace: 'AWS/ApplicationELB',
+              metricName: 'HTTPCode_ELB_5XX_Count',
+              dimensionsMap: { LoadBalancer: alb.loadBalancerFullName },
+              statistic: 'Sum',
+              period: cdk.Duration.minutes(1),
+            }),
+            target5xx: new cloudwatch.Metric({
+              namespace: 'AWS/ApplicationELB',
+              metricName: 'HTTPCode_Target_5XX_Count',
+              dimensionsMap: { LoadBalancer: alb.loadBalancerFullName },
+              statistic: 'Sum',
+              period: cdk.Duration.minutes(1),
+            }),
+          },
+          period: cdk.Duration.minutes(1),
+        }),
+        threshold: 5,
+        evaluationPeriods: 5,
+        datapointsToAlarm: 3,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      })
+      elb5xxAlarm.addAlarmAction(alarmAction)
+      cdk.Tags.of(elb5xxAlarm).add('Project', 'Homemade')
+
+      const unhealthyTargetAlarm = new cloudwatch.Alarm(this, 'TargetUnhealthyAlarm', {
+        alarmName: 'homemade-web-targets-unhealthy',
+        alarmDescription: 'Healthy host count on the target group dropped below 1.',
+        metric: targetGroup.metrics.healthyHostCount({
+          period: cdk.Duration.minutes(1),
+          statistic: 'Minimum',
+        }),
+        threshold: 1,
+        evaluationPeriods: 2,
+        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      })
+      unhealthyTargetAlarm.addAlarmAction(alarmAction)
+      cdk.Tags.of(unhealthyTargetAlarm).add('Project', 'Homemade')
+    }
 
     const runningTaskCountAlarm = new cloudwatch.Alarm(this, 'EcsRunningTaskAlarm', {
       alarmName: 'homemade-web-running-task-count',
@@ -891,7 +935,7 @@ export class HomemadeStack extends cdk.Stack {
       description: 'LOOM_RENDER_S3_BUCKET for loom-fargate-render.ts',
     })
 
-    new cdk.CfnOutput(this, 'AlbDnsName', {
+    if (alb) new cdk.CfnOutput(this, 'AlbDnsName', {
       value: alb.loadBalancerDnsName,
       description: 'Point Cloudflare DNS at this',
       exportName: 'HomemadeAlbDnsName',
