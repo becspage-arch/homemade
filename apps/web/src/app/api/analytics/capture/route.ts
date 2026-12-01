@@ -6,6 +6,7 @@ import * as Sentry from '@sentry/nextjs'
 import { categoryFor } from '@/lib/analytics-events'
 import { getOrCreateSessionId } from '@/lib/analytics-session'
 import { deriveDeviceClass } from '@/lib/acquisition'
+import { isBotUserAgent } from '@/lib/bot-user-agent'
 
 /**
  * Client-side dual-fire ingress.
@@ -65,6 +66,9 @@ export async function POST(req: Request) {
   const h = await headers()
   const userAgent = h.get('user-agent')
   const country = h.get('cf-ipcountry')
+  // Browsers always send a user agent; a missing one or a crawler's is
+  // dropped (204 keeps the beacon quiet) so bots don't fill the table.
+  if (!userAgent || isBotUserAgent(userAgent)) return new Response(null, { status: 204 })
   const deviceClass = deriveDeviceClass(userAgent)
 
   let sessionId: string

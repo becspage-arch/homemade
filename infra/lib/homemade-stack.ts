@@ -316,7 +316,9 @@ export class HomemadeStack extends cdk.Stack {
     const cluster = new ecs.Cluster(this, 'Cluster', {
       vpc,
       clusterName: 'homemade',
-      containerInsightsV2: ecs.ContainerInsights.ENABLED,
+      // Off since the 1 Dec 2026 cost review: the plain AWS/ECS CPU and memory
+      // metrics cover what we look at, without the extra metric charges.
+      containerInsightsV2: ecs.ContainerInsights.DISABLED,
     })
 
     // 0.5 vCPU / 1 GB. The previous 256/512 (0.25 vCPU) was too starved to
@@ -488,12 +490,14 @@ export class HomemadeStack extends cdk.Stack {
 
     // Desired count is env-controllable so the very first `cdk deploy` can run
     // with 0 tasks (infra-only), then we push an image to ECR and scale up.
-    // Steady state runs at 2 — eliminates the ~90s cold-start downtime that a
-    // single task crash incurred (perf-audit-001 issue #8). The deploy
-    // workflow's `aws ecs update-service --desired-count` must match.
+    // Steady state runs at 1 (cost review, 1 Dec 2026): the two tasks averaged
+    // ~3% CPU, so the second one was ~$25/month of idle insurance against the
+    // ~90s restart if a task crashes. Deploys still roll with no downtime
+    // (maxHealthyPercent 200). The deploy workflow's
+    // `aws ecs update-service --desired-count` must match.
     const desiredCount = process.env.WEB_DESIRED_COUNT
       ? parseInt(process.env.WEB_DESIRED_COUNT, 10)
-      : 2
+      : 1
 
     const service = new ecs.FargateService(this, 'WebService', {
       serviceName: 'homemade-web',

@@ -8,6 +8,16 @@ Updated each working session.
 
 ---
 
+## Hosting cost cuts (2026-12-01)
+
+AWS forecast passed $100/month, so a cost review (Bec approved all cuts):
+one web task instead of two (CDK default and `deploy.yml` both 1; the pair
+averaged ~3% CPU), Container Insights off in CDK source, crawler user agents
+no longer written to `AnalyticsEvent` or PostHog (`lib/bot-user-agent.ts`),
+and the nightly rollup now deletes anonymous raw events older than 120 days
+(signed-in rows stay for the cohort rollup). Still to do: replace the ALB
+with a Cloudflare Tunnel (~$27/month).
+
 ## In flight — orchestrator sessions (read before starting work)
 
 Per the merging rules in `CLAUDE.md`: each orchestrator lists what it owns so

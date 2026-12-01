@@ -6,6 +6,7 @@ import * as Sentry from '@sentry/nextjs'
 import { categoryFor, type PosthogEvent } from './analytics-events'
 import { getOrCreateSessionId } from './analytics-session'
 import { deriveDeviceClass } from './acquisition'
+import { isBotUserAgent } from './bot-user-agent'
 
 export type { PosthogEvent }
 
@@ -32,7 +33,7 @@ async function dualFireToDb(args: {
   event: string
   distinctId: string
   properties?: Record<string, unknown>
-}): Promise<void> {
+}): Promise<boolean> {
   // Pull request-scoped context where available. Inngest steps / cron jobs
   // have no `headers()` — we tolerate the throw and write a minimal row.
   let url: string | null = null
@@ -51,6 +52,9 @@ async function dualFireToDb(args: {
   } catch {
     // No request scope — leave the request fields null.
   }
+  // Crawlers render pages too (tutorial_viewed fires on render); keep them
+  // out of the table. Events with no request (Inngest jobs) still land.
+  if (isBotUserAgent(userAgent)) return false
   if (url) {
     try {
       pathname = new URL(url).pathname
@@ -121,6 +125,7 @@ async function dualFireToDb(args: {
   } catch (err) {
     Sentry.captureException(err, { tags: { area: 'analytics', sink: 'db' } })
   }
+  return true
 }
 
 /**
@@ -139,7 +144,8 @@ export async function captureServerEvent(args: {
 }): Promise<void> {
   // DB sink first — it's the canonical store; we never want a PostHog
   // hiccup to silently drop the row from the admin dashboards.
-  await dualFireToDb(args)
+  const isPerson = await dualFireToDb(args)
+  if (!isPerson) return
   const ph = getPostHog()
   if (!ph) return
   try {
