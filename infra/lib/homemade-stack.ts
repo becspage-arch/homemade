@@ -491,7 +491,7 @@ export class HomemadeStack extends cdk.Stack {
     // ────────────────────────────────────────────────────────────────
     // Cloudflare Tunnel (cost review, 1 Dec 2026).
     //
-    // CLOUDFLARE_TUNNEL=1 adds a `cloudflared` sidecar that dials OUT to
+    // The `cloudflared` sidecar that dials OUT to
     // Cloudflare and hands visitors to the web container on localhost:3000,
     // so the site no longer needs a load balancer in front of it. The tunnel
     // token lives in Secrets Manager `homemade/cloudflare-tunnel-token`, and
@@ -499,11 +499,16 @@ export class HomemadeStack extends cdk.Stack {
     // http://localhost:3000. The sidecar only starts once the web container
     // is healthy, so a rolling deploy never sends visitors to a cold task.
     //
-    // REMOVE_ALB=1 (only together with CLOUDFLARE_TUNNEL=1, and only after the
-    // DNS records point at the tunnel) then drops the ALB further down.
+    // REMOVE_ALB drops the ALB further down.
+    //
+    // LIVE since 2 Dec 2026: homemade.education is a CNAME to tunnel
+    // 3e777170-a0e8-45e5-af02-caf254db3e68.cfargotunnel.com and the ALB is
+    // gone, so both are now ON by default. A plain `cdk deploy` keeps the site
+    // up. To go back to the ALB: deploy with CLOUDFLARE_TUNNEL=1 REMOVE_ALB=0,
+    // point the apex CNAME at the new ALB DNS name, then drop the tunnel.
     // ────────────────────────────────────────────────────────────────
-    const cloudflareTunnel = process.env.CLOUDFLARE_TUNNEL === '1'
-    const removeAlb = cloudflareTunnel && process.env.REMOVE_ALB === '1'
+    const cloudflareTunnel = process.env.CLOUDFLARE_TUNNEL !== '0'
+    const removeAlb = cloudflareTunnel && process.env.REMOVE_ALB !== '0'
     if (cloudflareTunnel) {
       const tunnelTokenSecret = secretsmanager.Secret.fromSecretNameV2(
         this,

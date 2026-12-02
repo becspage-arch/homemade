@@ -39,13 +39,29 @@ secrets) and rolled via update-service. Because the GitHub deploy uses
 `--force-new-deployment` with NO `--task-definition`, out-of-band revisions
 persist across code deploys (verified).
 
+**Cloudflare Tunnel, no ALB (since 2 Dec 2026, cost review).** Visitors reach
+the web task through a `cloudflared` sidecar in the same task (tunnel
+`homemade-web`, id 3e777170-a0e8-45e5-af02-caf254db3e68, token in Secrets
+Manager `homemade/cloudflare-tunnel-token`, hostnames homemade.education and
+www -> http://localhost:3000, configured remotely in Cloudflare). The apex
+CNAME points at `<tunnel id>.cfargotunnel.com`; the ALB, its listeners, its
+Cloudflare-only ingress rules and the two ALB alarms are deleted. The stack
+defaults CLOUDFLARE_TUNNEL and REMOVE_ALB to ON, so a plain `cdk deploy` keeps
+this; never set either to 0 without repointing DNS first. The service runs ONE
+task (WEB_DESIRED_COUNT / deploy.yml both 1) and Container Insights is off.
+The web task def is now `homemade-web:25`, CDK-managed. The `homemade-claude`
+Cloudflare API token has Account Cloudflare Tunnel Edit + Zone DNS Edit.
+When the ALB went, ECS kept a stale target-group link; it was cleared with
+`aws ecs update-service --load-balancers '[]'` and the old draining task was
+stopped by hand.
+
 **A naive `cdk deploy` rips out production secrets (and can revert Clerk to dev).**
 The stack gates most env/secrets behind deploy-time flags, and the deployed
 stack was last applied with a specific set. If you don't replicate them, the
 synthesized template DROPS whatever you didn't enable. As of the 2026-06-23
 go-live the live stack needs these env vars set at deploy time, or `cdk diff`
 shows destructive changes:
-- `ORIGIN_CERT_ARN=arn:aws:acm:eu-west-2:213615929920:certificate/0d005b14-a834-45bf-b4ee-eaee93d135a1` (omitting it DESTROYS the HTTPS:443 listener → site down)
+- `ORIGIN_CERT_ARN=...0d005b14...` (only matters if the ALB is ever brought back; with the tunnel there is no listener)
 - `HTTP_PORT_80_REDIRECT=1` (port 80 redirects to HTTPS)
 - `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` — the **pk_live** value, read from `.env.credentials` at deploy time (the literal key used to be written out here; removed 2026-09-06 because this repo is public and notes carry no key values, even publishable ones). **Clerk went LIVE 2026-06-23.** The deployed value is now the **pk_live** key (from `.env.credentials`) and Secrets Manager `homemade/clerk-secret-key` now holds the **sk_live** key. Pass the **pk_live** key on any future `cdk deploy` — passing the old pk_test value would REVERT the site to the Clerk dev instance (re-breaks the ~100-user cap + soft-404). All 5 Clerk prod DNS records (`clerk` / `accounts` / `clkmail` / `clk._domainkey` / `clk2._domainkey` → `*.clerk.services`) already resolve in Cloudflare.
 - **RECONCILED 2026-07-05: a `cdk deploy` (adding the loom-render Fargate resources, [[project/project_loom_fargate_render]]) reconciled the CLI revision back to CDK management — WebTask is now `homemade-web:20`, CDK-managed, with pk_live + all MOUNT_* secrets preserved (the full prod env below was passed). So the ":19 via CLI" note below is historical; the drift is closed. A future `cdk deploy` from a clean env still needs the same flags/values or it reverts. Also proved claude-deploy CAN run `cdk deploy` itself (it has `sts:AssumeRole` on the CDK bootstrap roles) — no separate admin identity required.**

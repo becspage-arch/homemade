@@ -15,8 +15,9 @@ one web task instead of two (CDK default and `deploy.yml` both 1; the pair
 averaged ~3% CPU), Container Insights off in CDK source, crawler user agents
 no longer written to `AnalyticsEvent` or PostHog (`lib/bot-user-agent.ts`),
 and the nightly rollup now deletes anonymous raw events older than 120 days
-(signed-in rows stay for the cohort rollup). Still to do: replace the ALB
-with a Cloudflare Tunnel (~$27/month).
+(signed-in rows stay for the cohort rollup). 2 Dec: the ALB is replaced by a
+Cloudflare Tunnel (cloudflared sidecar, `homemade-web:25`), Container Insights
+is off live. See notes/deploy_cdk_gotchas.md before any `cdk deploy`.
 
 ## In flight — orchestrator sessions (read before starting work)
 
