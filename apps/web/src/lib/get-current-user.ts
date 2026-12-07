@@ -12,6 +12,7 @@ import {
 import { computeSignupRisk } from './signup-risk'
 import { getClientIp, getClientUserAgent } from './client-ip'
 import { checkRateLimit } from './ratelimit'
+import { isMissingClerkMiddlewareError } from './clerk-errors'
 
 /** Update `lastSeenAt` at most once per hour per user, fire-and-forget. */
 const LAST_SEEN_THROTTLE_MS = 60 * 60 * 1000
@@ -52,13 +53,20 @@ export const getCurrentDbUser = cache(async (): Promise<User | null> => {
   // Clerk's `currentUser()` throws when it can't detect clerkMiddleware on
   // the request — e.g. an RSC sub-request that skipped the matcher, or a bot
   // probe hitting a path the matcher excluded. Treat that as "no user" rather
-  // than 500-ing the whole render. Still report to Sentry as a breadcrumb so
-  // genuine regressions stay visible.
+  // than 500-ing the whole render.
+  //
+  // The "can't detect clerkMiddleware" case is expected on every 404 for a
+  // path the proxy matcher skips (scanner probes like `/credentials.json`,
+  // iOS `/apple-touch-icon*.png` requests), so it is NOT reported: it was
+  // ~98% of the Sentry error quota (Dec 2026) and buried real errors. Any
+  // other Clerk failure is still reported.
   let clerkUser: Awaited<ReturnType<typeof currentUser>>
   try {
     clerkUser = await currentUser()
   } catch (err) {
-    Sentry.captureException(err, { level: 'warning', tags: { source: 'getCurrentDbUser' } })
+    if (!isMissingClerkMiddlewareError(err)) {
+      Sentry.captureException(err, { level: 'warning', tags: { source: 'getCurrentDbUser' } })
+    }
     return null
   }
   if (!clerkUser) return null
