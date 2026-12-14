@@ -127,11 +127,21 @@ export function trimDescription(raw: string | null | undefined): string | null {
   return cleaned.slice(0, MAX_DESCRIPTION - 1).trimEnd() + '…'
 }
 
+/**
+ * Metadata for every 404 (missing routes, hidden categories, unpublished
+ * tutorials). Deliberately carries NO canonical, hreflang or og:url: a 404
+ * is not a copy of any other page, and pointing every 404 at the homepage
+ * made Bing flag "a large number of pages pointing to the same canonical
+ * URL" (Dec 2026). noindex + the 404 status is the whole signal.
+ */
 export function notFoundMetadata(): Metadata {
-  return buildPublicMetadata({
+  const base = buildPublicMetadata({
     title: 'Not found',
     description: 'The page you were looking for has moved or never existed.',
     path: '/',
     index: false,
   })
+  const { alternates: _alternates, openGraph, ...rest } = base
+  const { url: _url, ...og } = (openGraph ?? {}) as Record<string, unknown>
+  return { ...rest, openGraph: og as Metadata['openGraph'] }
 }
