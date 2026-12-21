@@ -38,9 +38,16 @@ if (process.env.NEXT_PUBLIC_SENTRY_DSN) {
     // is the signature of a third-party script scanning the page's structured
     // data, not something in our bundle. Filtered by the exact accessor
     // rather than a blanket JSON-LD pattern.
+    //
+    // "Invalid call to runtime.sendMessage(). Tab not found." (HOMEMADE-WEB-33,
+    // Mobile Safari): thrown by Safari's web-extension API when an extension's
+    // content script messages its background page after the tab went away.
+    // The event has no stack frames and nothing in our code calls
+    // runtime.sendMessage, so it is extension noise, not ours to fix.
     ignoreErrors: [
       /Object Not Found Matching Id/i,
       /r\["@context"\]\.toLowerCase/,
+      /runtime\.sendMessage\(\)/,
     ],
     beforeSend(event: Sentry.ErrorEvent): Sentry.ErrorEvent | null {
       // Drop the event entirely unless the user has granted error-monitoring
@@ -53,7 +60,8 @@ if (process.env.NEXT_PUBLIC_SENTRY_DSN) {
         values?.some(
           (v) =>
             v.value?.includes('Object Not Found Matching Id') ||
-            v.value?.includes('r["@context"].toLowerCase'),
+            v.value?.includes('r["@context"].toLowerCase') ||
+            v.value?.includes('runtime.sendMessage()'),
         )
       ) {
         return null
