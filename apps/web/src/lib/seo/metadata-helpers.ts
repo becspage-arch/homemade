@@ -48,7 +48,8 @@ export function buildPublicMetadata(input: PublicMetadataInput): Metadata {
   // Pre-launch, the whole site is held out of search regardless of per-page
   // opt-in (SITE_NOINDEX). Flip the flag on launch day to honour each page's
   // own index choice again.
-  const indexable = !SITE_NOINDEX && input.index !== false
+  const optedOut = input.index === false
+  const indexable = !SITE_NOINDEX && !optedOut
 
   const ogImages =
     input.imageUrl
@@ -66,19 +67,26 @@ export function buildPublicMetadata(input: PublicMetadataInput): Metadata {
     title,
     description: description ?? undefined,
     keywords: input.keywords && input.keywords.length ? input.keywords : undefined,
-    alternates: {
-      canonical: absoluteUrl,
-      languages: {
-        'en-GB': absoluteUrl,
-        'en-US': absoluteUrl,
-        'x-default': absoluteUrl,
-      },
-    },
+    // A page that opts out of the index (filtered/paginated listings,
+    // search, 404s, unlisted patterns) carries no canonical or hreflang.
+    // Those views differ from the page they would point at, and Bing flags
+    // "many pages pointing to the same canonical URL" when they share one
+    // (Dec 2026). noindex alone is the signal for them.
+    alternates: optedOut
+      ? undefined
+      : {
+          canonical: absoluteUrl,
+          languages: {
+            'en-GB': absoluteUrl,
+            'en-US': absoluteUrl,
+            'x-default': absoluteUrl,
+          },
+        },
     openGraph: {
       title,
       description: description ?? undefined,
       type: input.ogType ?? 'website',
-      url: absoluteUrl,
+      url: optedOut ? undefined : absoluteUrl,
       siteName: SITE_NAME,
       images: ogImages,
       ...(input.publishedTime
@@ -129,19 +137,14 @@ export function trimDescription(raw: string | null | undefined): string | null {
 
 /**
  * Metadata for every 404 (missing routes, hidden categories, unpublished
- * tutorials). Deliberately carries NO canonical, hreflang or og:url: a 404
- * is not a copy of any other page, and pointing every 404 at the homepage
- * made Bing flag "a large number of pages pointing to the same canonical
- * URL" (Dec 2026). noindex + the 404 status is the whole signal.
+ * tutorials). index: false means no canonical, hreflang or og:url: a 404 is
+ * not a copy of the homepage.
  */
 export function notFoundMetadata(): Metadata {
-  const base = buildPublicMetadata({
+  return buildPublicMetadata({
     title: 'Not found',
     description: 'The page you were looking for has moved or never existed.',
     path: '/',
     index: false,
   })
-  const { alternates: _alternates, openGraph, ...rest } = base
-  const { url: _url, ...og } = (openGraph ?? {}) as Record<string, unknown>
-  return { ...rest, openGraph: og as Metadata['openGraph'] }
 }
